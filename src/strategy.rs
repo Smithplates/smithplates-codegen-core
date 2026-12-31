@@ -353,6 +353,9 @@ impl Strategy {
     }
 }
 
+/// Bundled language configurations available to providers.
+pub const LANGUAGES: &[&str] = &["java", "python", "rust", "typescript"];
+
 /// Built-in naming and type conventions shared with non-HTTP output.
 pub fn base_config(key: &str) -> Option<&'static [u8]> {
     match key {
@@ -386,6 +389,13 @@ pub fn fresh_avoiding(mut base: String, taken: impl Fn(&str) -> bool) -> String 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bundled_languages_have_base_configs() {
+        for language in LANGUAGES {
+            assert!(base_config(&format!("{language}/base_config.json")).is_some());
+        }
+    }
 
     #[test]
     fn role_specific_remapping() {

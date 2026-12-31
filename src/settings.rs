@@ -1,6 +1,7 @@
 //! Decode the unwrapped `plugins.smithplates` object before model or resource lookup.
 
 use serde_json::{Map, Value};
+use std::any::Any;
 
 mod outputs;
 
@@ -57,6 +58,18 @@ pub fn normalize_with(
     features: &[Feature],
     rules: &LanguageRules,
 ) -> Result<Value, String> {
+    normalize_with_context(settings, features, rules, &mut ())
+}
+
+/// Normalize settings while exposing an opaque provider context to callbacks.
+/// The context is available through [`Language::context`] and is ignored by
+/// callbacks that do not request it.
+pub fn normalize_with_context<C: Any>(
+    settings: &Value,
+    features: &[Feature],
+    rules: &LanguageRules,
+    context: &mut C,
+) -> Result<Value, String> {
     let mut normalized = settings.clone();
     let languages = normalized
         .as_object_mut()
@@ -81,6 +94,7 @@ pub fn normalize_with(
             source: &source,
             rules,
             errors: &mut errors,
+            context: Some(&mut *context),
         }
         .normalize(config, features);
     }
@@ -113,6 +127,7 @@ pub struct Language<'a> {
     pub source: &'a Value,
     rules: &'a LanguageRules,
     pub errors: &'a mut Vec<String>,
+    context: Option<&'a mut dyn Any>,
 }
 
 #[derive(Clone, Copy)]
@@ -171,6 +186,11 @@ impl Language<'_> {
     /// Whether non-classpath template directories are enabled for this language.
     pub fn external(&self) -> bool {
         self.external
+    }
+
+    /// Access the provider context supplied to [`normalize_with_context`].
+    pub fn context<T: Any>(&mut self) -> Option<&mut T> {
+        self.context.as_mut()?.downcast_mut::<T>()
     }
 
     fn normalize(&mut self, config: &mut Value, features: &[Feature]) {
@@ -353,5 +373,44 @@ impl Language<'_> {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct Policy {
+        default: &'static str,
+    }
+
+    fn apply(language: &mut Language<'_>, _path: &str, target: &mut Value) {
+        if let Some(policy) = language.context::<Policy>()
+            && target["root"].is_null()
+        {
+            target["root"] = policy.default.into();
+        }
+    }
+
+    const FEATURE: Feature = Feature {
+        key: "sql",
+        missing: "a SQL generator",
+        normalize: Some(apply),
+        check_locations: None,
+    };
+
+    #[test]
+    fn provider_context_is_optional_and_typed() {
+        let settings = json!({"custom": {"sql": {}}});
+        let mut policy = Policy { default: "value" };
+        let normalized =
+            normalize_with_context(&settings, &[FEATURE], &NO_RULES, &mut policy).unwrap();
+        assert_eq!(normalized["custom"]["sql"]["root"], "value");
+        assert!(
+            normalize_with(&settings, &[FEATURE], &NO_RULES).unwrap()["custom"]["sql"]
+                .get("root")
+                .is_none()
+        );
     }
 }
