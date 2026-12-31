@@ -432,9 +432,27 @@ fn lexical_includes_are_checked_in_each_scope() {
 #[test]
 fn rendering_and_inspection_reject_shadowed_roots_before_evaluation() {
     example(|v, root| {
-        for key in ["id", "subject", "operation", "models", "service", "loop"] {
+        let reserved = [
+            "id",
+            "subject",
+            "operation",
+            "models",
+            "service",
+            "loop",
+            "true",
+            "false",
+        ];
+        for key in reserved
+            .into_iter()
+            .chain(["", "1", "2nd", "Some", "a.b", "a-b"])
+        {
             let collision = || Some(Projection::new(key, || Ok(true)));
-            let error = format!("reserved template variable `{key}`");
+            let kind = if reserved.contains(&key) {
+                "reserved"
+            } else {
+                "invalid"
+            };
+            let error = format!("{kind} template variable `{key}`");
             assert_eq!(inspect_with(&v, collision()).unwrap_err(), error);
             assert_eq!(
                 Interpreter::default()

@@ -63,6 +63,8 @@ pub struct Projection<'a> {
 
 impl<'a> Projection<'a> {
     /// Build the value at most once, on first use during rendering or inspection.
+    /// Use an ASCII identifier starting with a lowercase letter or underscore.
+    /// Built-in names and Boolean literals are reserved.
     pub fn new<T: record::Expose + 'a>(
         name: &'static str,
         build: impl FnOnce() -> Result<T> + 'a,

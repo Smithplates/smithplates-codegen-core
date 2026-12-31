@@ -213,11 +213,21 @@ pub(super) const ROOTS: [&str; 10] = [
 
 impl Bindings {
     pub fn new(v: &Context<'_>) -> Result<Self> {
-        if let Some(p) = &v.projection
-            && (ROOTS.contains(&p.name)
-                || matches!(p.name, "subject" | "model" | "operation" | "loop"))
-        {
-            return Err(format!("reserved template variable `{}`", p.name));
+        if let Some(p) = &v.projection {
+            let name = p.name;
+            if ROOTS.contains(&name)
+                || matches!(
+                    name,
+                    "subject" | "model" | "operation" | "loop" | "true" | "false"
+                )
+            {
+                return Err(format!("reserved template variable `{name}`"));
+            }
+            if !name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(format!("invalid template variable `{name}`"));
+            }
         }
         Ok(Self {
             subject: v.subject.map(|id| {
