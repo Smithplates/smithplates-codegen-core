@@ -1,47 +1,94 @@
 //! Decode the unwrapped `plugins.smithplates` object before model or resource lookup.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 
 mod outputs;
-/// SQL checks run per target, then once across all configured languages.
-pub struct Sql {
-    pub normalize: fn(&mut Language<'_>, &str, &mut Value),
-    pub check_locations: fn(&serde_json::Map<String, Value>, &mut Vec<String>),
+
+pub type LocationCheck = fn(&Map<String, Value>, &mut Vec<String>);
+
+/// One feature section registered by a provider.
+#[derive(Clone, Copy)]
+pub struct Feature {
+    /// Feature key in each language block.
+    pub key: &'static str,
+    /// Generator description used when this feature has no callback.
+    pub missing: &'static str,
+    /// Normalize one feature target. `None` rejects standalone use of the key.
+    pub normalize: Option<fn(&mut Language<'_>, &str, &mut Value)>,
+    /// Whole-file checks run after every language has been normalized.
+    pub check_locations: Option<LocationCheck>,
 }
 
-pub type Http = fn(&mut Language<'_>, &str, &mut Value);
+/// Language-level hooks supplied by the feature or language owner.
+pub struct LanguageRules {
+    /// Handle an exact-case, provider-owned language key; return false for unknown keys.
+    pub key: fn(&mut Language<'_>, &str, &str, &mut Value) -> bool,
+    /// Validate provider-owned language fields after traversal.
+    pub finish: fn(&mut Language<'_>, &str, &mut Value),
+    /// Diagnostic for a reserved unknown key, or `None` for the generic message.
+    pub unknown: fn(&str, &str) -> Option<String>,
+    /// Additional expected keys appended to the generic unknown-key diagnostic.
+    pub expected: &'static str,
+    /// Reserved top-level language IDs and their diagnostics.
+    pub rejected: &'static [(&'static str, &'static str)],
+}
+
+fn no_key(_: &mut Language<'_>, _: &str, _: &str, _: &mut Value) -> bool {
+    false
+}
+
+fn no_finish(_: &mut Language<'_>, _: &str, _: &mut Value) {}
+
+fn no_unknown(_: &str, _: &str) -> Option<String> {
+    None
+}
+
+/// Rules with no provider-owned language keys.
+pub const NO_RULES: LanguageRules = LanguageRules {
+    key: no_key,
+    finish: no_finish,
+    unknown: no_unknown,
+    expected: "",
+    rejected: &[],
+};
+
 pub fn normalize_with(
     settings: &Value,
-    http: Option<Http>,
-    sql: Option<&Sql>,
+    features: &[Feature],
+    rules: &LanguageRules,
 ) -> Result<Value, String> {
     let mut normalized = settings.clone();
     let languages = normalized
         .as_object_mut()
         .ok_or("smithplates plugin settings must be a JSON object")?;
     if languages.is_empty() {
-        return Err(
-            "smithplates plugin requires at least one language with `sql` or `http`".into(),
-        );
+        return Err(format!(
+            "smithplates plugin requires at least one language with {}",
+            feature_names(features)
+        ));
     }
 
     let mut errors = Vec::new();
     for (id, config) in languages.iter_mut() {
-        if id == "openTelemetry" {
-            errors.push("smithplates.openTelemetry must be under smithplates.python".into());
+        if let Some((_, message)) = rules.rejected.iter().find(|(key, _)| id == key) {
+            errors.push((*message).to_owned());
             continue;
         }
+        let source = config.clone();
         Language {
             id,
             external: config["enableExternalTemplates"].as_bool().unwrap_or(false),
-            defaults: Telemetry::defaults(config),
+            source: &source,
+            rules,
             errors: &mut errors,
         }
-        .normalize(config, http, sql);
+        .normalize(config, features);
     }
 
-    if let Some(sql) = sql {
-        (sql.check_locations)(languages, &mut errors);
+    for feature in features {
+        if let Some(check) = feature.check_locations {
+            check(languages, &mut errors);
+        }
     }
     if errors.is_empty() {
         Ok(normalized)
@@ -50,199 +97,233 @@ pub fn normalize_with(
     }
 }
 
-/// `settings` is one language block. Missing targets never need helpers.
-pub fn instrumented(settings: &Value, role: &str) -> bool {
-    let target = match role {
-        "sql" => &settings["sql"],
-        "server" | "client" => &settings["http"][role],
-        _ => return false,
-    };
-    target.is_object() && Telemetry::defaults(settings).overridden(target).active()
-}
-
-#[derive(Clone, Copy)]
-struct Telemetry {
-    enabled: bool,
-    traces: bool,
-    metrics: bool,
-}
-
-impl Telemetry {
-    fn defaults(settings: &Value) -> Self {
-        Self {
-            enabled: false,
-            traces: true,
-            metrics: true,
-        }
-        .overridden(settings)
-    }
-
-    fn overridden(self, target: &Value) -> Self {
-        let flags = &target["openTelemetry"];
-        Self {
-            enabled: flags["enabled"].as_bool().unwrap_or(self.enabled),
-            traces: flags["traces"].as_bool().unwrap_or(self.traces),
-            metrics: flags["metrics"].as_bool().unwrap_or(self.metrics),
-        }
-    }
-
-    fn active(self) -> bool {
-        self.enabled && (self.traces || self.metrics)
-    }
-
-    // Apply the switch only after each signal has inherited its own default.
-    fn effective(self) -> Value {
-        json!({
-            "enabled": self.active(),
-            "traces": self.enabled && self.traces,
-            "metrics": self.enabled && self.metrics,
-        })
+fn feature_names(features: &[Feature]) -> String {
+    let names: Vec<_> = features.iter().map(|f| format!("`{}`", f.key)).collect();
+    match names.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, before)) => format!("{} or {last}", before.join(", ")),
     }
 }
 
 pub struct Language<'a> {
     pub id: &'a str,
     external: bool,
-    defaults: Telemetry,
+    /// The original language block before normalization.
+    pub source: &'a Value,
+    rules: &'a LanguageRules,
     pub errors: &'a mut Vec<String>,
 }
 
 #[derive(Clone, Copy)]
-pub enum Field {
+pub enum FieldKind {
     Text,
     Flag,
     Block,
     Array,
-    Selector,
-    NamespacePackages,
-    OpenTelemetry,
 }
-use Field::*;
+
+#[derive(Clone, Copy)]
+pub enum ExactRule {
+    Error(fn(&str, &str, &str) -> String),
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+pub struct Field {
+    kind: Option<FieldKind>,
+    exact: Option<ExactRule>,
+}
+
+impl Field {
+    pub const TEXT: Self = Self {
+        kind: Some(FieldKind::Text),
+        exact: None,
+    };
+    pub const FLAG: Self = Self {
+        kind: Some(FieldKind::Flag),
+        exact: None,
+    };
+    pub const BLOCK: Self = Self {
+        kind: Some(FieldKind::Block),
+        exact: None,
+    };
+    pub const ARRAY: Self = Self {
+        kind: Some(FieldKind::Array),
+        exact: None,
+    };
+    /// A provider-validated value that requires exact case; wrong case is unknown.
+    pub const PROVIDER: Self = Self {
+        kind: None,
+        exact: Some(ExactRule::Unknown),
+    };
+
+    /// Require exact case and a non-null value, reporting `message` otherwise.
+    pub const fn exact(self, message: fn(&str, &str, &str) -> String) -> Self {
+        Self {
+            exact: Some(ExactRule::Error(message)),
+            ..self
+        }
+    }
+}
 
 impl Language<'_> {
-    fn normalize(&mut self, config: &mut Value, http: Option<Http>, sql: Option<&Sql>) {
+    /// Whether non-classpath template directories are enabled for this language.
+    pub fn external(&self) -> bool {
+        self.external
+    }
+
+    fn normalize(&mut self, config: &mut Value, features: &[Feature]) {
         let path = format!("smithplates.{}", self.id);
         let Some(fields) = config.as_object_mut() else {
             self.errors.push(format!("{path} must be an object"));
             return;
         };
-        // The language dispatcher matches feature names case-insensitively.
+        // Feature keys match case-insensitively.
         for key in fields.keys().cloned().collect::<Vec<_>>() {
-            let name = key.to_ascii_lowercase();
-            match name.as_str() {
-                "sql" | "http" if name != key => {
-                    if fields.contains_key(&name) {
-                        self.errors.push(format!("{path} contains duplicate `{name}` entries"));
+            if let Some(feature) = features
+                .iter()
+                .find(|feature| feature.key.eq_ignore_ascii_case(&key))
+            {
+                let name = feature.key;
+                if name != key {
+                    if fields.contains_key(name) {
+                        self.errors
+                            .push(format!("{path} contains duplicate `{name}` entries"));
                     } else {
                         let value = fields.remove(&key).unwrap();
-                        fields.insert(name, value);
+                        fields.insert(name.to_owned(), value);
                     }
                 }
+                continue;
+            }
+            let name = key.to_ascii_lowercase();
+            match name.as_str() {
                 "enableexternaltemplates" if key != "enableExternalTemplates" => {
                     fields.remove(&key);
                 }
-                "sql" | "http" | "enableexternaltemplates" => (),
+                "enableexternaltemplates" => (),
                 "sourceoutputdir" | "testoutputdir" => self.errors.push(format!(
                     "{path}.{key}: `sourceOutputDir` and `testOutputDir` have been removed; specify them per-entry in the target's `outputs` array instead"
                 )),
-                _ if key == "openTelemetry" => (),
-                _ if key == "templateSourcesDirectory"
-                    && matches!(self.id, "python" | "typescript" | "rust") => {
-                    if !self.external {
-                        self.errors.push(format!(
-                            "{path}.{key} requires `enableExternalTemplates` to be true"
-                        ));
-                    }
-                    if fields[&key].as_str().is_none_or(|s| s.trim().is_empty()) {
-                        self.errors.push(format!("{path}.{key} requires a nonempty path"));
+                _ => {
+                    let key_rule = self.rules.key;
+                    let handled = key_rule(
+                        self,
+                        &path,
+                        &key,
+                        fields.get_mut(&key).expect("key came from this map"),
+                    );
+                    if !handled {
+                        if let Some(message) = (self.rules.unknown)(&path, &key) {
+                            self.errors.push(message);
+                        } else {
+                            self.errors.push(format!(
+                                "{path} contains unknown key '{key}'; expected {}",
+                                self.expected_keys(features)
+                            ));
+                        }
                     }
                 }
-                _ => self.errors.push(format!(
-                    "{path} contains unknown key '{key}'; expected `sql`, `http`, `enableExternalTemplates`, `templateSourcesDirectory` for bundled languages, or Python-only `openTelemetry`"
-                )),
             }
         }
-        if !fields.contains_key("sql") && !fields.contains_key("http") {
-            self.errors
-                .push(format!("{path} requires at least one of `sql` or `http`"));
+        if !features
+            .iter()
+            .any(|feature| fields.contains_key(feature.key))
+        {
+            self.errors.push(format!(
+                "{path} requires at least one of {}",
+                feature_names(features)
+            ));
         }
         if fields.contains_key("enableExternalTemplates") {
             config["enableExternalTemplates"] = self.external.into();
         }
-        self.telemetry(&path, config, false);
-        for feature in ["sql", "http"] {
-            let default_root = self.bundled() && self.id != "java";
-            if let Some(target) = config.get_mut(feature) {
-                let path = format!("{path}.{feature}");
-                if !target.is_object() {
-                    self.errors.push(format!("{path} must be an object"));
-                    continue;
-                }
-                if feature == "sql" {
-                    if let Some(sql) = sql {
-                        (sql.normalize)(self, &path, target);
-                    } else {
-                        self.errors.push(format!("{path} requires a SQL generator"));
-                    }
-                } else if let Some(http) = http {
-                    http(self, &path, target);
-                } else {
-                    self.errors
-                        .push(format!("{path} requires an HTTP generator"));
-                }
-                if default_root && target["rootNamespace"].is_null() {
-                    target["rootNamespace"] = "generated".into();
-                }
+        (self.rules.finish)(self, &path, config);
+        for feature in features {
+            let Some(target) = config.get_mut(feature.key) else {
+                continue;
+            };
+            let path = format!("{path}.{}", feature.key);
+            if !target.is_object() {
+                self.errors.push(format!("{path} must be an object"));
+                continue;
+            }
+            if let Some(normalize) = feature.normalize {
+                normalize(self, &path, target);
+            } else {
+                self.errors
+                    .push(format!("{path} requires {}", feature.missing));
             }
         }
     }
 
-    fn bundled(&self) -> bool {
-        self.id == "java"
-            || matches!(
-                self.id.to_ascii_lowercase().as_str(),
-                "python" | "typescript" | "rust"
-            )
+    fn expected_keys(&self, features: &[Feature]) -> String {
+        let mut keys: Vec<_> = features
+            .iter()
+            .map(|feature| format!("`{}`", feature.key))
+            .collect();
+        keys.push("`enableExternalTemplates`".into());
+        let mut expected = keys.join(", ");
+        if !self.rules.expected.is_empty() {
+            expected.push_str(", ");
+            expected.push_str(self.rules.expected);
+        }
+        expected
     }
 
-    // Legacy strict decoding checks allowed keys without case, then reads exact
-    // spellings. Split-output fields additionally reject wrong case and null.
+    /// Validate schema fields with legacy case/null handling or explicit rules.
     pub fn fields(&mut self, path: &str, value: &mut Value, schema: &[(&str, Field)]) {
         let mut unknown = Vec::new();
         value.as_object_mut().unwrap().retain(|key, field| {
-            let Some(&(name, kind)) = schema.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)) else {
-                if key == "openTelemetry" {
-                    self.errors.push(format!(
-                        "{path}.openTelemetry is unsupported; use python, python.http.server, python.http.client or python.sql"
-                    ));
+            let Some(&(name, metadata)) = schema
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            else {
+                if let Some(message) = (self.rules.unknown)(path, key) {
+                    self.errors.push(message);
                 } else {
                     unknown.push(key.clone());
                 }
                 return false;
             };
-            if (matches!(kind, Selector | NamespacePackages) || name == "bindingsOnly") && (key != name || field.is_null()) {
-                self.errors.push(format!("{path}.{key}: HTTP field '{key}' must use exact case and be non-null"));
-                return false;
-            }
-            if matches!(name, "migrationDiff" | "migrationEngine") && (key != name || field.is_null()) {
-                self.errors.push(format!("{path}.{key}: use `{name}` with a non-null object"));
-                return false;
-            }
-            if matches!(kind, OpenTelemetry) {
-                if key != name {
-                    unknown.push(key.clone());
+            match metadata.exact {
+                Some(ExactRule::Error(message)) => {
+                    if key != name || field.is_null() {
+                        self.errors.push(message(path, key, name));
+                        return false;
+                    }
                 }
-                return key == name;
+                Some(ExactRule::Unknown) => {
+                    if key != name {
+                        unknown.push(key.clone());
+                        return false;
+                    }
+                    return true;
+                }
+                None => {
+                    if key != name || field.is_null() {
+                        return false;
+                    }
+                }
             }
-            if key != name || field.is_null() {
-                return false;
+            let Some(kind) = metadata.kind else {
+                return true;
+            };
+            let valid = match kind {
+                FieldKind::Text => field.is_string(),
+                FieldKind::Flag => field.is_boolean(),
+                FieldKind::Block => field.is_object(),
+                FieldKind::Array => field.is_array(),
+            };
+            if valid {
+                return true;
             }
             let expected = match kind {
-                Text if !field.is_string() => "a string",
-                Flag | NamespacePackages if !field.is_boolean() => "a boolean",
-                Block if !field.is_object() => "an object",
-                Array | Selector if !field.is_array() => "an array",
-                _ => return true,
+                FieldKind::Text => "a string",
+                FieldKind::Flag => "a boolean",
+                FieldKind::Block => "an object",
+                FieldKind::Array => "an array",
             };
             self.errors.push(format!("{path}.{key} must be {expected}"));
             false
@@ -259,33 +340,8 @@ impl Language<'_> {
         }
     }
 
-    pub fn telemetry(&mut self, path: &str, value: &mut Value, target: bool) {
-        if let Some(flags) = value.get("openTelemetry") {
-            let path = format!("{path}.openTelemetry");
-            if self.id != "python" {
-                self.errors
-                    .push(format!("{path} is supported only for python"));
-            } else if let Some(fields) = flags.as_object() {
-                for (key, field) in fields {
-                    if !matches!(key.as_str(), "enabled" | "traces" | "metrics") {
-                        self.errors.push(format!(
-                            "{path}.{key} is unknown; expected enabled, traces or metrics"
-                        ));
-                    } else if !field.is_boolean() {
-                        self.errors.push(format!("{path}.{key} must be a boolean"));
-                    }
-                }
-            } else {
-                self.errors.push(format!("{path} must be an object"));
-            }
-        }
-        if target && self.id == "python" {
-            value["openTelemetry"] = self.defaults.overridden(value).effective();
-        }
-    }
-
-    /// Validate the roots and report whether bundled variant rules apply.
-    pub fn templates(&mut self, path: &str, target: &Value, feature: &str) -> bool {
+    /// Validate generic external and classpath template root rules.
+    pub fn template_roots(&mut self, path: &str, target: &Value) {
         for key in ["templateDirectory", "additionalTemplatesDirectory"] {
             if let Some(root) = target[key].as_str()
                 && !root.starts_with("classpath:")
@@ -297,22 +353,5 @@ impl Language<'_> {
                 ));
             }
         }
-        let default = format!("classpath:{}/src/{feature}", self.id);
-        let available = self.id == "python"
-            || (feature == "db" && self.id == "java")
-            || (feature == "http/client" && matches!(self.id, "typescript" | "rust"));
-        if let Some(root) = target["templateDirectory"].as_str() {
-            // Replacement decks supply their own defaults and variants.
-            return available && root.trim_end_matches('/') == default;
-        }
-        if !self.bundled() {
-            self.errors.push(format!(
-                "{path} requires `templateDirectory` because bundled templates are not available for '{}'; supported bundled languages: java, python, rust, typescript",
-                self.id
-            ));
-        } else if !available {
-            self.errors.push(format!("{path}: missing codegen output deck: {default}/outputs.json; specify `templateDirectory`"));
-        }
-        available
     }
 }
