@@ -7,6 +7,9 @@ mod outputs;
 
 pub type LocationCheck = fn(&Map<String, Value>, &mut Vec<String>);
 
+/// Context-aware whole-file check; the provider context is available through the first argument.
+pub type ContextLocationCheck = fn(&mut dyn Any, &Map<String, Value>, &mut Vec<String>);
+
 /// One feature section registered by a provider.
 #[derive(Clone, Copy)]
 pub struct Feature {
@@ -17,7 +20,22 @@ pub struct Feature {
     /// Normalize one feature target. `None` rejects standalone use of the key.
     pub normalize: Option<fn(&mut Language<'_>, &str, &mut Value)>,
     /// Whole-file checks run after every language has been normalized.
+    /// Ignored when `check_locations_with_context` is present.
     pub check_locations: Option<LocationCheck>,
+    /// Context-aware whole-file checks run after every language has been normalized.
+    pub check_locations_with_context: Option<ContextLocationCheck>,
+}
+
+/// Context-aware language-level hooks supplied by the feature or language owner.
+#[derive(Clone, Copy)]
+pub struct ContextRules {
+    /// Additional expected keys appended to the generic unknown-key diagnostic.
+    /// Returning `Some` replaces the static `LanguageRules::expected` suffix.
+    pub expected: fn(&mut dyn Any) -> Option<String>,
+    /// Diagnostic for a reserved unknown key, or `None` for the generic message.
+    pub unknown: fn(&mut dyn Any, &str, &str) -> Option<String>,
+    /// Reserved top-level language IDs and their diagnostics.
+    pub rejected: fn(&mut dyn Any, &str) -> Option<String>,
 }
 
 /// Language-level hooks supplied by the feature or language owner.
@@ -32,6 +50,8 @@ pub struct LanguageRules {
     pub expected: &'static str,
     /// Reserved top-level language IDs and their diagnostics.
     pub rejected: &'static [(&'static str, &'static str)],
+    /// Optional context-aware language rules.
+    pub context: Option<ContextRules>,
 }
 
 fn no_key(_: &mut Language<'_>, _: &str, _: &str, _: &mut Value) -> bool {
@@ -51,6 +71,7 @@ pub const NO_RULES: LanguageRules = LanguageRules {
     unknown: no_unknown,
     expected: "",
     rejected: &[],
+    context: None,
 };
 
 pub fn normalize_with(
@@ -87,6 +108,12 @@ pub fn normalize_with_context<C: Any>(
             errors.push((*message).to_owned());
             continue;
         }
+        if let Some(context_rules) = rules.context
+            && let Some(message) = (context_rules.rejected)(&mut *context as &mut dyn Any, id)
+        {
+            errors.push(message);
+            continue;
+        }
         let source = config.clone();
         Language {
             id,
@@ -100,7 +127,9 @@ pub fn normalize_with_context<C: Any>(
     }
 
     for feature in features {
-        if let Some(check) = feature.check_locations {
+        if let Some(check) = feature.check_locations_with_context {
+            check(&mut *context as &mut dyn Any, languages, &mut errors);
+        } else if let Some(check) = feature.check_locations {
             check(languages, &mut errors);
         }
     }
@@ -235,12 +264,12 @@ impl Language<'_> {
                         fields.get_mut(&key).expect("key came from this map"),
                     );
                     if !handled {
-                        if let Some(message) = (self.rules.unknown)(&path, &key) {
+                        if let Some(message) = self.unknown_message(&path, &key) {
                             self.errors.push(message);
                         } else {
+                            let expected = self.expected_keys(features);
                             self.errors.push(format!(
-                                "{path} contains unknown key '{key}'; expected {}",
-                                self.expected_keys(features)
+                                "{path} contains unknown key '{key}'; expected {expected}"
                             ));
                         }
                     }
@@ -278,16 +307,33 @@ impl Language<'_> {
         }
     }
 
-    fn expected_keys(&self, features: &[Feature]) -> String {
+    fn unknown_message(&mut self, path: &str, key: &str) -> Option<String> {
+        if let Some(message) = (self.rules.unknown)(path, key) {
+            return Some(message);
+        }
+        let context_rules = self.rules.context?;
+        let context = self.context.as_mut()?;
+        (context_rules.unknown)(&mut **context, path, key)
+    }
+
+    fn expected_keys(&mut self, features: &[Feature]) -> String {
         let mut keys: Vec<_> = features
             .iter()
             .map(|feature| format!("`{}`", feature.key))
             .collect();
         keys.push("`enableExternalTemplates`".into());
         let mut expected = keys.join(", ");
-        if !self.rules.expected.is_empty() {
+        let context_expected = if let Some(context_rules) = self.rules.context {
+            self.context
+                .as_mut()
+                .and_then(|context| (context_rules.expected)(&mut **context))
+        } else {
+            None
+        };
+        let extra = context_expected.as_deref().unwrap_or(self.rules.expected);
+        if !extra.is_empty() {
             expected.push_str(", ");
-            expected.push_str(self.rules.expected);
+            expected.push_str(extra);
         }
         expected
     }
@@ -300,7 +346,7 @@ impl Language<'_> {
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case(key))
             else {
-                if let Some(message) = (self.rules.unknown)(path, key) {
+                if let Some(message) = self.unknown_message(path, key) {
                     self.errors.push(message);
                 } else {
                     unknown.push(key.clone());
@@ -398,6 +444,7 @@ mod tests {
         missing: "a SQL generator",
         normalize: Some(apply),
         check_locations: None,
+        check_locations_with_context: None,
     };
 
     #[test]
@@ -411,6 +458,73 @@ mod tests {
             normalize_with(&settings, &[FEATURE], &NO_RULES).unwrap()["custom"]["sql"]
                 .get("root")
                 .is_none()
+        );
+    }
+
+    const CONTEXT_FEATURE: Feature = Feature {
+        key: "sql",
+        missing: "a SQL generator",
+        normalize: Some(apply),
+        check_locations: Some(|_, errors| errors.push("fallback".into())),
+        check_locations_with_context: Some(|context, languages, errors| {
+            let policy = context
+                .downcast_mut::<Policy>()
+                .expect("provider policy context");
+            if languages
+                .get("custom")
+                .and_then(|language| language["sql"]["root"].as_str())
+                == Some(policy.default)
+            {
+                errors.push("context-check".into());
+            }
+        }),
+    };
+
+    const CONTEXT_RULES: LanguageRules = LanguageRules {
+        key: no_key,
+        finish: no_finish,
+        unknown: no_unknown,
+        expected: "fallback",
+        rejected: &[],
+        context: Some(ContextRules {
+            expected: |context| Some(context.downcast_mut::<Policy>()?.default.to_owned()),
+            unknown: |_, path, key| {
+                (key == "invalid").then(|| format!("{path}.{key}: context-unknown"))
+            },
+            rejected: |_, id| (id == "reserved").then(|| "reserved-by-policy".to_owned()),
+        }),
+    };
+
+    #[test]
+    fn context_location_checks_and_language_rules_receive_provider_context() {
+        let settings = json!({"custom": {"SQL": {"root": "value"}}});
+        let mut policy = Policy { default: "value" };
+        let error =
+            normalize_with_context(&settings, &[CONTEXT_FEATURE], &CONTEXT_RULES, &mut policy)
+                .unwrap_err();
+        assert_eq!(error, "context-check");
+        let settings = json!({"reserved": {"sql": {}}});
+        let error =
+            normalize_with_context(&settings, &[CONTEXT_FEATURE], &CONTEXT_RULES, &mut policy)
+                .unwrap_err();
+        assert_eq!(error, "reserved-by-policy");
+        let settings = json!({"custom": {"sql": {}, "invalid": true}});
+        let error =
+            normalize_with_context(&settings, &[CONTEXT_FEATURE], &CONTEXT_RULES, &mut policy)
+                .unwrap_err();
+        assert!(
+            error.contains("smithplates.custom.invalid: context-unknown"),
+            "{error}"
+        );
+        let settings = json!({"custom": {"sql": {}, "unknown": true}});
+        let error =
+            normalize_with_context(&settings, &[CONTEXT_FEATURE], &CONTEXT_RULES, &mut policy)
+                .unwrap_err();
+        assert!(
+            error.contains(
+                "contains unknown key 'unknown'; expected `sql`, `enableExternalTemplates`, value"
+            ),
+            "{error}"
         );
     }
 }
