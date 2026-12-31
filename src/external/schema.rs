@@ -218,7 +218,16 @@ impl Bindings {
             if ROOTS.contains(&name)
                 || matches!(
                     name,
-                    "subject" | "model" | "operation" | "loop" | "true" | "false"
+                    "subject"
+                        | "model"
+                        | "operation"
+                        | "loop"
+                        | "true"
+                        | "false"
+                        | "_"
+                        | "crate"
+                        | "super"
+                        | "self"
                 )
             {
                 return Err(format!("reserved template variable `{name}`"));

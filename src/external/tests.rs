@@ -441,6 +441,10 @@ fn rendering_and_inspection_reject_shadowed_roots_before_evaluation() {
             "loop",
             "true",
             "false",
+            "_",
+            "crate",
+            "super",
+            "self",
         ];
         for key in reserved
             .into_iter()
