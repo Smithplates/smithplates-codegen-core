@@ -1,0 +1,11 @@
+[package]
+name = "smithplates-codegen-assets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embed generator decks, runtime files and checked template sources"
+
+[lints]
+workspace = true
