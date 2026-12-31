@@ -4,7 +4,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,32 +107,28 @@ pub struct Strategy {
     #[serde(skip)]
     model_classes: BTreeMap<String, String>,
     #[serde(skip)]
-    path_module: Option<String>,
+    file_rewrites: BTreeMap<String, String>,
 }
 
 impl Strategy {
-    /// New languages ship one base configuration beside each replacement deck.
+    /// Load a language strategy from bundled configuration or caller-provided template directories.
     pub fn configured(
         language: &str,
-        settings: &Value,
+        bundled: bool,
+        external: bool,
+        sections: &[&Value],
         root: &std::path::Path,
     ) -> Result<Self, String> {
-        if matches!(language, "python" | "typescript" | "rust")
-            || (language == "java" && crate::settings::java_entities(settings))
-        {
+        if bundled {
             return Self::new(language);
         }
-        if settings["enableExternalTemplates"] != true {
+        if !external {
             return Err(format!(
                 "{language}: custom languages require enableExternalTemplates"
             ));
         }
         let mut config = None;
-        for target in [
-            &settings["http"]["server"],
-            &settings["http"]["client"],
-            &settings["sql"],
-        ] {
+        for target in sections {
             if !target.is_object() {
                 continue;
             }
@@ -154,44 +150,6 @@ impl Strategy {
         let config = base_config(&format!("{language}/base_config.json"))
             .ok_or_else(|| format!("unsupported language: {language}"))?;
         Self::from_json(std::str::from_utf8(config).map_err(|e| e.to_string())?)
-    }
-
-    pub fn python_http(model: &Value) -> Result<Self, String> {
-        let mut strategy = Self::new("python")?;
-        let shapes = model["shapes"].as_object().ok_or("missing shapes")?;
-        if !shapes
-            .keys()
-            .map(|id| name(id))
-            .any(|s| matches!(s, "__name__" | "__file__") || s.eq_ignore_ascii_case("__path__"))
-        {
-            return Ok(strategy);
-        }
-        // Reserve both classes and modules before applying service filters.
-        let mut classes = BTreeSet::new();
-        let mut files = BTreeSet::new();
-        for (id, shape) in shapes {
-            if matches!(
-                shape["type"].as_str(),
-                Some("structure" | "union" | "enum" | "intEnum")
-            ) {
-                classes.insert(strategy.base_class(name(id)));
-                files.insert(strategy.base_file(name(id)));
-            }
-        }
-        for key in ["__name__", "__file__"] {
-            if classes.contains(key) {
-                let class = fresh_avoiding(format!("Model{key}"), |s| classes.contains(s));
-                strategy.model_classes.insert(key.into(), class);
-            }
-        }
-        // Importing __path__.py replaces the package's search path.
-        if files.contains("__path__.py") {
-            let stem = fresh_avoiding("model__path__".into(), |stem| {
-                files.contains(&format!("{stem}.py"))
-            });
-            strategy.path_module = Some(format!("{stem}.py"));
-        }
-        Ok(strategy)
     }
 
     pub fn from_json(config: &str) -> Result<Self, String> {
@@ -247,6 +205,16 @@ impl Strategy {
             .unwrap_or(result)
     }
 
+    /// Resolve a projection-specific class name for one simple model name.
+    pub fn rename_class(&mut self, model: &str, class: String) {
+        self.model_classes.insert(model.to_owned(), class);
+    }
+
+    /// Rewrite a formatted file name for all models that resolve to it.
+    pub fn rewrite_file(&mut self, from: &str, to: String) {
+        self.file_rewrites.insert(from.to_owned(), to);
+    }
+
     /// Model class name, including any projection-specific collision resolution.
     pub fn class(&self, input: &str) -> String {
         self.model_classes
@@ -269,12 +237,7 @@ impl Strategy {
     }
     pub fn file(&self, input: &str) -> String {
         let file = self.base_file(input);
-        if file == "__path__.py"
-            && let Some(module) = &self.path_module
-        {
-            return module.clone();
-        }
-        file
+        self.file_rewrites.get(&file).cloned().unwrap_or(file)
     }
     pub fn base_file(&self, input: &str) -> String {
         self.format(&self.naming_strategy.file_names, input)
@@ -441,22 +404,13 @@ mod tests {
     }
 
     #[test]
-    fn only_python_http_escapes_the_resolved_package_path_filename() {
-        let mut model = json!({"shapes":{"sample#__Path__":{"type":"structure"}}});
-        let http = Strategy::python_http(&model).unwrap();
-        assert_eq!(http.file("__Path__"), "model__path__.py");
-        assert_eq!(http.class("__Path__"), "__Path__");
-        assert_eq!(http.file("__other__"), "__other__.py");
-        assert_eq!(
-            Strategy::new("python").unwrap().file("__Path__"),
-            "__path__.py"
-        );
-
-        model["shapes"]["sample#Model__Path__"] = json!({"type":"union"});
-        model["shapes"]["other#Model__path___"] = json!({"type":"enum"});
-        let http = Strategy::python_http(&model).unwrap();
-        assert_eq!(http.file("__Path__"), "model__path____.py");
-        assert_eq!(http.file("Model__Path__"), "model__path__.py");
+    fn provider_specific_classes_and_files_can_be_rewritten() {
+        let mut strategy = Strategy::new("python").unwrap();
+        strategy.rename_class("__name__", "Model__name__".into());
+        strategy.rewrite_file("__path__.py", "model__path__.py".into());
+        assert_eq!(strategy.class("__name__"), "Model__name__");
+        assert_eq!(strategy.file("__Path__"), "model__path__.py");
+        assert_eq!(strategy.file("Other"), "other.py");
     }
 
     #[test]

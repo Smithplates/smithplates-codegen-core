@@ -3,15 +3,6 @@
 use serde_json::{Value, json};
 
 mod outputs;
-/// Java was previously a custom language. Filesystem replacement decks
-/// retain their own base configuration and namespace defaults.
-pub fn java_entities(settings: &Value) -> bool {
-    settings["sql"].is_object()
-        && settings["sql"]["templateDirectory"]
-            .as_str()
-            .is_none_or(|dir| dir.starts_with("classpath:"))
-}
-
 /// SQL checks run per target, then once across all configured languages.
 pub struct Sql {
     pub normalize: fn(&mut Language<'_>, &str, &mut Value),
@@ -180,8 +171,7 @@ impl Language<'_> {
         }
         self.telemetry(&path, config, false);
         for feature in ["sql", "http"] {
-            let default_root = self.bundled()
-                && (self.id != "java" || (feature == "sql" && java_entities(config)));
+            let default_root = self.bundled() && self.id != "java";
             if let Some(target) = config.get_mut(feature) {
                 let path = format!("{path}.{feature}");
                 if !target.is_object() {

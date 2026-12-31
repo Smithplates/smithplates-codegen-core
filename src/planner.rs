@@ -145,10 +145,9 @@ impl Plan<'_> {
         group: &'a Group<'_>,
         package: &'a str,
     ) -> View<'a> {
-        let mut view = self.view(group.service, package);
+        let mut view = self.view(group.service, package, &artifact.role);
         view.id = &artifact.id;
         view.template = &artifact.template;
-        view.role = &artifact.role;
         view.variant = &artifact.variant;
         view.subject = group.subject;
         view.tag = group.tag;
@@ -162,7 +161,7 @@ impl Plan<'_> {
         view
     }
 
-    pub fn view<'a>(&'a self, service: &'a Service, package: &'a str) -> View<'a> {
+    pub fn view<'a>(&'a self, service: &'a Service, package: &'a str, role: &'a str) -> View<'a> {
         View {
             model: self.model,
             language: self.language,
@@ -173,7 +172,7 @@ impl Plan<'_> {
             models: self.models,
             subject: None,
             tag: None,
-            role: "sql",
+            role,
             variant: "",
             template: "",
             id: "",
