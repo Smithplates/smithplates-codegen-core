@@ -10,7 +10,10 @@ Use a single full Git revision for this library and the
 `smithplates-codegen-assets` build dependency across the dependency graph.
 
 1. Decode the unwrapped language settings with `settings::normalize_with`.
-   Pass each enabled feature's validation functions.
+   Pass each registered feature's key and callbacks plus the caller-owned
+   language rules. Feature owners supply settings schemas, field constraints
+   and availability diagnostics; the core traverses all registered features
+   and validates external template roots.
 2. Call `model::prepare_with` to expand mixins and validate effective traits
    on shapes and members. `model::services_with` visits nested resources
    before `model::select` filters outputs. `neutral::lower` retains applied

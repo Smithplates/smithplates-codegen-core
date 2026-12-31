@@ -1,11 +1,11 @@
-use super::{Field::*, Language, Value};
+use super::{Field, Language, Value};
 
 impl Language<'_> {
     pub fn outputs(
         &mut self,
         path: &str,
         target: &mut Value,
-        extra: &[(&str, super::Field)],
+        extra: &[(&str, Field)],
         check: impl Fn(&mut Self, &str, &mut Value),
     ) {
         let Some(entries) = target
@@ -18,10 +18,10 @@ impl Language<'_> {
             return;
         };
         let mut schema = vec![
-            ("services", Array),
-            ("sourceOutputDir", Text),
-            ("testOutputDir", Text),
-            ("packageName", Text),
+            ("services", Field::ARRAY),
+            ("sourceOutputDir", Field::TEXT),
+            ("testOutputDir", Field::TEXT),
+            ("packageName", Field::TEXT),
         ];
         schema.extend_from_slice(extra);
         for (index, entry) in entries.iter_mut().enumerate() {
