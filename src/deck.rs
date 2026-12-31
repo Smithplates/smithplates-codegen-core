@@ -157,7 +157,6 @@ impl Directory {
                 };
                 let key = format!("{dir}/{file}");
                 asset(&key)
-                    .or_else(|| crate::asset(&key))
                     .map(<[u8]>::to_vec)
                     .ok_or_else(|| format!("missing resource: {key}"))
             }
@@ -358,4 +357,35 @@ pub fn resolve(
     }
     outputs.retain(|a| keep.contains(&a.id));
     Ok(outputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caller_asset(key: &str) -> Option<&'static [u8]> {
+        match key {
+            "custom/outputs.json" => Some(
+                br#"{"shared":[{"id":"helper","artifactKind":"src","template":"helper.py","outputPath":"helper.py","binding":{"type":"once"}}]}"#,
+            ),
+            "custom/helper.py" => Some(b"caller helper"),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn builtin_decks_only_read_caller_assets() {
+        let missing = Directory::Builtin("python/src/telemetry".into(), |_| None);
+        assert_eq!(
+            missing.load().err().unwrap(),
+            "missing codegen output deck: missing resource: python/src/telemetry/outputs.json"
+        );
+
+        let supplied = Directory::Builtin("custom".into(), caller_asset);
+        let deck = supplied.load().unwrap();
+        let artifacts = deck.expand(&supplied, "server", &[], true).unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].id, "helper");
+        assert!(matches!(&artifacts[0].source, Source::Copy(bytes) if bytes == b"caller helper"));
+    }
 }
