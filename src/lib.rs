@@ -71,30 +71,26 @@ pub fn namespace(id: &str) -> &str {
     id.split_once('#').map_or("", |(namespace, _)| namespace)
 }
 
-/// Shared naming conventions and telemetry resources.
+/// Shared language naming configurations.
 pub fn asset(key: &str) -> Option<&'static [u8]> {
-    match key {
-        "python/src/telemetry/_otel.py" => {
-            Some(include_bytes!("../resources/python/src/telemetry/_otel.py"))
+    strategy::base_config(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asset;
+
+    #[test]
+    fn shared_assets_only_include_language_base_configs() {
+        for language in ["java", "python", "rust", "typescript"] {
+            assert!(asset(&format!("{language}/base_config.json")).is_some());
         }
-        "python/src/telemetry/_otel_db.py" => Some(include_bytes!(
-            "../resources/python/src/telemetry/_otel_db.py"
-        )),
-        "python/src/telemetry/_otel_db_metrics.py" => Some(include_bytes!(
-            "../resources/python/src/telemetry/_otel_db_metrics.py"
-        )),
-        "python/src/telemetry/_otel_http.py" => Some(include_bytes!(
-            "../resources/python/src/telemetry/_otel_http.py"
-        )),
-        "python/src/telemetry/_otel_server.py" => Some(include_bytes!(
-            "../resources/python/src/telemetry/_otel_server.py"
-        )),
-        "python/src/telemetry/_otel_websocket.py" => Some(include_bytes!(
-            "../resources/python/src/telemetry/_otel_websocket.py"
-        )),
-        "python/src/telemetry/outputs.json" => Some(include_bytes!(
-            "../resources/python/src/telemetry/outputs.json"
-        )),
-        _ => strategy::base_config(key),
+        for key in [
+            "python/src/telemetry/_otel.py",
+            "python/src/telemetry/outputs.json",
+            "other",
+        ] {
+            assert!(asset(key).is_none(), "{key}");
+        }
     }
 }
